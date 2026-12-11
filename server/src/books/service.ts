@@ -11,6 +11,7 @@ import { fuseRanks } from '../search/hybrid.js'
 import { rerankCandidates } from '../search/rerank.js'
 import { saveVectors, searchVectors } from '../search/vectors.js'
 
+import type { RankedFragment } from '../search/hybrid.js'
 import type { CandidateFragment } from '../search/rerank.js'
 import type { Book, Fragment, Source } from '../types.js'
 
@@ -66,7 +67,12 @@ export interface Answer {
   sources: Source[]
 }
 
-function toCandidates(book: Book, ranked: { id: string, relevance: number }[]): CandidateFragment[] {
+const SEARCH_POOL_SIZE = 25
+const NEIGHBOR_SEEDS = 4
+const NEIGHBOR_RESERVE = 6
+const NEIGHBOR_DECAY = 0.75
+
+function toCandidates(book: Book, ranked: Pick<RankedFragment, 'id' | 'relevance'>[]): CandidateFragment[] {
   return ranked.flatMap((item) => {
     const fragment = book.fragments.find((each: Fragment) => each.id === item.id)
 
@@ -86,7 +92,7 @@ function expandWithNeighbors(book: Book, candidates: CandidateFragment[], limit:
   const seen = new Set(candidates.map((item: CandidateFragment) => item.fragment.id))
   const expanded = [...candidates]
 
-  for (const seed of candidates.slice(0, 4)) {
+  for (const seed of candidates.slice(0, NEIGHBOR_SEEDS)) {
     for (const offset of [-1, 1]) {
       if (expanded.length >= limit) {
         return expanded.slice(0, limit)
@@ -96,7 +102,7 @@ function expandWithNeighbors(book: Book, candidates: CandidateFragment[], limit:
 
       if (neighbor && neighbor.chapter === seed.fragment.chapter && !seen.has(neighbor.id)) {
         seen.add(neighbor.id)
-        expanded.push({ fragment: neighbor, relevance: Number((seed.relevance * 0.75).toFixed(4)) })
+        expanded.push({ fragment: neighbor, relevance: Number((seed.relevance * NEIGHBOR_DECAY).toFixed(4)) })
       }
     }
   }
@@ -104,38 +110,43 @@ function expandWithNeighbors(book: Book, candidates: CandidateFragment[], limit:
   return expanded.slice(0, limit)
 }
 
-export async function retrieveFragments(book: Book, question: string, mode?: SearchMode): Promise<CandidateFragment[]> {
+export async function retrieveFragments(
+  book: Book,
+  question: string,
+  mode?: SearchMode,
+  limit = config.contextLimit,
+): Promise<CandidateFragment[]> {
   const activeMode = mode ?? (config.rerankEnabled ? 'hybrid-rerank' : 'hybrid')
 
   if (activeMode === 'bm25') {
-    return mapIdsToCandidates(book, searchBm25(book.id, book.fragments, question, config.contextLimit))
+    return mapIdsToCandidates(book, searchBm25(book.id, book.fragments, question, limit))
   }
 
   const vector = await embedQuery(question)
 
   if (activeMode === 'vector') {
-    const vectorIds = await searchVectors(book.id, vector, config.contextLimit)
+    const vectorIds = await searchVectors(book.id, vector, limit)
 
     return mapIdsToCandidates(book, vectorIds)
   }
 
-  const vectorIds = await searchVectors(book.id, vector, 25)
-  const bm25Ids = searchBm25(book.id, book.fragments, question, 25)
+  const poolSize = Math.max(SEARCH_POOL_SIZE, limit)
+  const vectorIds = await searchVectors(book.id, vector, poolSize)
+  const bm25Ids = searchBm25(book.id, book.fragments, question, poolSize)
 
   if (activeMode === 'hybrid') {
-    return toCandidates(book, fuseRanks(vectorIds, bm25Ids, config.contextLimit))
+    return toCandidates(book, fuseRanks(vectorIds, bm25Ids, limit))
   }
 
-  const baseCount = Math.max(config.contextLimit, config.candidateLimit - 6)
-  const fused = toCandidates(book, fuseRanks(vectorIds, bm25Ids, baseCount))
-  const expanded = expandWithNeighbors(book, fused, config.candidateLimit)
+  const candidatePoolLimit = Math.max(config.candidateLimit, limit)
+  const allFused = toCandidates(book, fuseRanks(vectorIds, bm25Ids, candidatePoolLimit))
+  const seedCount = Math.max(limit, candidatePoolLimit - NEIGHBOR_RESERVE)
+  const expanded = expandWithNeighbors(book, allFused.slice(0, seedCount), candidatePoolLimit)
 
-  return rerankCandidates(question, expanded, config.contextLimit)
+  return rerankCandidates(question, expanded, limit, allFused)
 }
 
-export async function answerQuestion(book: Book, question: string, mode?: SearchMode): Promise<Answer> {
-  const candidates = await retrieveFragments(book, question, mode)
-
+export async function answerFromCandidates(question: string, candidates: CandidateFragment[]): Promise<Answer> {
   if (candidates.length === 0) {
     return { text: NOT_FOUND, sources: [] }
   }
@@ -149,4 +160,10 @@ export async function answerQuestion(book: Book, question: string, mode?: Search
   })
 
   return { text: renumberCitations(answer, cited), sources }
+}
+
+export async function answerQuestion(book: Book, question: string, mode?: SearchMode): Promise<Answer> {
+  const candidates = await retrieveFragments(book, question, mode)
+
+  return answerFromCandidates(question, candidates)
 }

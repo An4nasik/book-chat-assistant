@@ -1,6 +1,6 @@
-import { createBook, retrieveFragments } from './service'
+import { answerFromCandidates, answerQuestion, createBook, retrieveFragments } from './service'
 import { config } from '../config'
-import { chatJson, embedQuery } from '../llm/ollama'
+import { chat, chatJson, embedQuery } from '../llm/ollama'
 import { searchVectors } from '../search/vectors'
 
 jest.mock('../llm/ollama')
@@ -29,7 +29,7 @@ afterEach(() => {
 
 test('createBook пробрасывает maxChars и overlapParagraphs в chunkParagraphs', () => {
   const sample = ['Глава I', 'Первая короткая строка.', 'Вторая короткая строка.', 'Третья короткая строка.'].join('\n')
-  const book = createBook('test.txt', Buffer.from(sample), 50, 1)
+  const book = createBook('test.txt', Buffer.from(sample), 55, 1)
 
   expect(book.fragments.map((fragment) => fragment.text)).toEqual([
     'Первая короткая строка.\nВторая короткая строка.',
@@ -118,4 +118,16 @@ test('retrieveFragments в режиме hybrid-rerank добавляет сос�
 
   expect(results[0].fragment.id).toBe('f1')
   expect(results.some((item) => item.fragment.id === 'f3')).toBe(false)
+})
+
+test('answerQuestion передаёт явно выбранный режим поиска и обрабатывает пустой набор кандидатов', async () => {
+  const book = createBook('test.txt', Buffer.from(TEXT), 60)
+
+  jest.mocked(chat).mockResolvedValue('Она хотела быть артисткой [1].')
+
+  const found = await answerQuestion(book, 'артисткой', 'bm25')
+
+  expect(found.text).toBe('Она хотела быть артисткой [1].')
+  expect(found.sources[0].fragmentId).toBe('f2')
+  expect(await answerFromCandidates('Вопрос?', [])).toEqual({ text: 'В книге не нашлось ответа.', sources: [] })
 })

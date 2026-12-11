@@ -1,15 +1,15 @@
+import { existsSync } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
 import { EVAL_QUESTIONS } from './dataset.js'
 import { computeRetrievalMetrics, findFirstGoldRank, hasFullGoldCoverage } from './metrics.js'
-import { answerQuestion, createBook, indexBook, retrieveFragments } from '../books/service.js'
+import { answerFromCandidates, answerQuestion, createBook, indexBook, retrieveFragments } from '../books/service.js'
 import { config } from '../config.js'
-import { buildMessages, extractCitations, NOT_FOUND, renumberCitations } from '../llm/answer.js'
-import { chat } from '../llm/ollama.js'
+import { NOT_FOUND } from '../llm/answer.js'
 
-import type { EvalQuestion, RetrievalMetrics } from './metrics.js'
+import type { EvalQuestion, QuestionCategory, RetrievalMetrics } from './metrics.js'
 import type { SearchMode } from '../books/service.js'
 import type { Book, Fragment, Source } from '../types.js'
 
@@ -34,7 +34,7 @@ interface IndexedSet {
 
 interface QuestionRetrievalResult {
   id: string
-  category: string
+  category: QuestionCategory
   rank: number | null
   fullCoverage?: boolean
   ms: number
@@ -53,6 +53,38 @@ interface ModeEvaluation {
   multiFullCoverageRate: number
   perQuestion: QuestionRetrievalResult[]
 }
+
+interface ChunkingEvaluation {
+  config: ChunkConfig
+  books: Record<BookKey, { fragmentsCount: number, indexMs: number }>
+  totalIndexMs: number
+  metrics: RetrievalMetrics
+  avgRetrievalMs: number
+  multiFullCoverageRate: number
+}
+
+interface GenerationEvaluation {
+  id: string
+  bookKey: BookKey
+  category: QuestionCategory
+  question: string
+  totalMs: number
+  answerText: string
+  isNotFound: boolean
+  sourcesCount: number
+  sources: { fragmentId: string, chapter: string, relevance: number }[]
+  citedGoldHit?: boolean
+  fullCoverage?: boolean
+}
+
+interface KotikModeResult {
+  totalMs: number
+  answerText: string
+  citedGoldHit: boolean
+  sources: Source[]
+}
+
+const EVAL_RETRIEVAL_LIMIT = 8
 
 const CHUNK_CONFIGS: ChunkConfig[] = [
   { maxChars: 400, overlap: 0 },
@@ -81,6 +113,18 @@ const GENERATION_SAMPLE_IDS = new Set([
 
 function round2(value: number): number {
   return Number(value.toFixed(2))
+}
+
+function round4(value: number): number {
+  return Number(value.toFixed(4))
+}
+
+function resolveBooksDir(): string {
+  if (process.env.EVAL_BOOKS_DIR) {
+    return process.env.EVAL_BOOKS_DIR
+  }
+
+  return existsSync('/sample-books') ? '/sample-books' : path.resolve(process.cwd(), '../../sample-books')
 }
 
 // При нехватке памяти в Docker VM Ollama перезапускает runner; один повтор после короткой паузы завершает запрос на чистом кэше.
@@ -147,7 +191,7 @@ async function evaluateMode(
     }
 
     const start = Date.now()
-    const candidates = await retrieveFragments(books[q.bookKey], q.question, mode)
+    const candidates = await retrieveFragments(books[q.bookKey], q.question, mode, EVAL_RETRIEVAL_LIMIT)
     const ms = Date.now() - start
     const fragments = candidates.map((candidate) => candidate.fragment)
     const rank = findFirstGoldRank(fragments, q.goldSnippets)
@@ -171,7 +215,7 @@ async function evaluateMode(
   const metrics = computeRetrievalMetrics(perQuestion.map((item) => item.rank))
   const multiResults = perQuestion.filter((item) => item.fullCoverage !== undefined)
   const multiHits = multiResults.filter((item) => item.fullCoverage).length
-  const multiFullCoverageRate = multiResults.length === 0 ? 0 : Number((multiHits / multiResults.length).toFixed(4))
+  const multiFullCoverageRate = multiResults.length === 0 ? 0 : round4(multiHits / multiResults.length)
 
   return {
     mode,
@@ -199,7 +243,7 @@ async function runModeComparison(
 }
 
 async function main(): Promise<void> {
-  const booksDir = process.env.EVAL_BOOKS_DIR ?? '/sample-books'
+  const booksDir = resolveBooksDir()
   const outPath = process.env.EVAL_OUT_PATH ?? '/tmp/eval-results.json'
   const tempDataDir = await mkdtemp(path.join(tmpdir(), 'book-chat-eval-'))
   const prevDataDir = config.dataDir
@@ -213,7 +257,7 @@ async function main(): Promise<void> {
     }
     const answerable = EVAL_QUESTIONS.filter((q: EvalQuestion) => q.goldSnippets.length > 0)
     const indexedSets: IndexedSet[] = []
-    const chunkingExperiment = []
+    const chunkingExperiment: ChunkingEvaluation[] = []
 
     console.log('Эксперимент 1: сравнение параметров чанкинга...')
 
@@ -247,7 +291,7 @@ async function main(): Promise<void> {
     }
 
     console.log('Эксперимент 3: генерация ответов и проверка источников (стратифицированная выборка 14 вопросов)...')
-    const generationResults = []
+    const generationResults: GenerationEvaluation[] = []
     const generationQuestions = EVAL_QUESTIONS.filter((q: EvalQuestion) => GENERATION_SAMPLE_IDS.has(q.id))
 
     for (const q of generationQuestions) {
@@ -258,15 +302,9 @@ async function main(): Promise<void> {
 
       if (cached) {
         const start = Date.now()
-        const raw = await withRetry(() => chat(buildMessages(q.question, cached.candidates.map((item) => item.fragment))))
-        const cited = extractCitations(raw, cached.candidates.length)
-        const sources = cited.map((num: number) => {
-          const { fragment, relevance } = cached.candidates[num - 1]
+        const contextSlice = cached.candidates.slice(0, config.contextLimit)
 
-          return { fragmentId: fragment.id, chapter: fragment.chapter, text: fragment.text, relevance }
-        })
-
-        answer = { text: renumberCitations(raw, cited), sources }
+        answer = await withRetry(() => answerFromCandidates(q.question, contextSlice))
         totalMs = cached.ms + (Date.now() - start)
       } else {
         const start = Date.now()
@@ -274,6 +312,7 @@ async function main(): Promise<void> {
         answer = await withRetry(() => answerQuestion(baseSet.books[q.bookKey], q.question, 'hybrid-rerank'))
         totalMs = Date.now() - start
       }
+
       const sourceFragments = sourcesToFragments(answer.sources)
       const isAnswerable = q.goldSnippets.length > 0
       const citedGoldHit = isAnswerable ? findFirstGoldRank(sourceFragments, q.goldSnippets) !== null : undefined
@@ -299,7 +338,7 @@ async function main(): Promise<void> {
     }
 
     const kotikQuestion = EVAL_QUESTIONS.find((q: EvalQuestion) => q.id === 'q07') ?? EVAL_QUESTIONS[0]
-    const kotikComparison: Record<string, object> = {}
+    const kotikComparison: Partial<Record<SearchMode, KotikModeResult>> = {}
 
     for (const mode of ['hybrid', 'hybrid-rerank'] as SearchMode[]) {
       const start = Date.now()
@@ -315,6 +354,8 @@ async function main(): Promise<void> {
       }
     }
 
+    const answerableGen = generationResults.filter((item) => item.citedGoldHit !== undefined)
+    const unanswerableGen = generationResults.filter((item) => item.citedGoldHit === undefined)
     const report = {
       generatedAt: new Date().toISOString(),
       models: {
@@ -324,6 +365,7 @@ async function main(): Promise<void> {
       limits: {
         candidateLimit: config.candidateLimit,
         contextLimit: config.contextLimit,
+        evalRetrievalLimit: EVAL_RETRIEVAL_LIMIT,
       },
       datasetSize: {
         total: EVAL_QUESTIONS.length,
@@ -336,6 +378,14 @@ async function main(): Promise<void> {
         overlap600Overlap1: modesOverlap,
       },
       experiment3Generation: {
+        summary: {
+          evaluatedCount: generationResults.length,
+          answerableCount: answerableGen.length,
+          citedGoldHitRate: answerableGen.length === 0 ? 0 : round4(answerableGen.filter((item) => item.citedGoldHit).length / answerableGen.length),
+          unanswerableCount: unanswerableGen.length,
+          notFoundRejectionRate: unanswerableGen.length === 0 ? 0 : round4(unanswerableGen.filter((item) => item.isNotFound).length / unanswerableGen.length),
+          allCitationsWithinBounds: generationResults.every((item) => item.sourcesCount <= config.contextLimit),
+        },
         questions: generationResults,
         kotikComparison,
       },

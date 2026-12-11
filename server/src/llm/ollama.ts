@@ -41,29 +41,28 @@ export async function embedQuery(question: string): Promise<number[]> {
   return vector
 }
 
-export async function chat(messages: LlmMessage[]): Promise<string> {
+async function requestChat(messages: LlmMessage[], extra: object): Promise<string> {
   const result = await post<{ message: { content: string } }>('/api/chat', {
     model: config.chatModel,
     messages,
     stream: false,
     think: false,
-    options: { temperature: 0.2, num_ctx: 3072 },
+    ...extra,
   })
 
   // Если модель всё же вывела рассуждения, оставляем только текст после </think>.
   return result.message.content.replace(/^[\s\S]*<\/think>/, '').trim()
 }
 
-export async function chatJson<T>(messages: LlmMessage[], format: object): Promise<T> {
-  const result = await post<{ message: { content: string } }>('/api/chat', {
-    model: config.chatModel,
-    messages,
-    stream: false,
-    think: false,
+export async function chat(messages: LlmMessage[]): Promise<string> {
+  return requestChat(messages, { options: { temperature: 0.2, num_ctx: 3072 } })
+}
+
+export async function chatJson<T>(messages: LlmMessage[], format: Record<string, unknown>): Promise<T> {
+  const cleaned = await requestChat(messages, {
     format,
     options: { temperature: 0, num_predict: 160, num_ctx: 3072 },
   })
-  const cleaned = result.message.content.replace(/^[\s\S]*<\/think>/, '').trim()
 
   return JSON.parse(cleaned) as T
 }

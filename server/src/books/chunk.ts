@@ -21,7 +21,7 @@ export function chunkParagraphs(paragraphs: Paragraph[], maxChars = 600, overlap
       for (let idx = candidates.length - 1; idx >= 0; idx--) {
         const candidate = [candidates[idx], ...carried]
 
-        if (candidate.join('\n').length + nextLength <= maxChars) {
+        if (candidate.join('\n').length + 1 + nextLength <= maxChars) {
           carried.unshift(candidates[idx])
         } else {
           break
@@ -40,7 +40,7 @@ export function chunkParagraphs(paragraphs: Paragraph[], maxChars = 600, overlap
     if (paragraph.chapter !== chapter) {
       flush(false)
       chapter = paragraph.chapter
-    } else if (lines.length > overlapCount && lines.join('\n').length + paragraph.text.length > maxChars) {
+    } else if (lines.length > overlapCount && lines.join('\n').length + 1 + paragraph.text.length > maxChars) {
       flush(true, paragraph.text.length)
     }
 

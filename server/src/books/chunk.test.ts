@@ -57,3 +57,16 @@ test('абзац длиннее maxChars при перекрытии не дуб
     { id: 'f1', index: 1, chapter: 'I', text: 'bbbb' },
   ])
 })
+
+test('учитывает символ перевода строки при проверке maxChars с перекрытием', () => {
+  const fragments = chunkParagraphs([
+    { chapter: 'I', text: 'aaaa' },
+    { chapter: 'I', text: 'bbbbb' },
+    { chapter: 'I', text: 'ccccc' },
+  ], 10, 1)
+
+  expect(fragments).toEqual([
+    { id: 'f0', index: 0, chapter: 'I', text: 'aaaa\nbbbbb' },
+    { id: 'f1', index: 1, chapter: 'I', text: 'ccccc' },
+  ])
+})
