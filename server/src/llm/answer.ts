@@ -14,7 +14,7 @@ const SYSTEM_PROMPT = [
 
 export function buildMessages(question: string, fragments: Fragment[]): LlmMessage[] {
   const context = fragments
-    .map((fragment: Fragment, index: number) => `[${index + 1}] (${fragment.chapter})\n${fragment.text}`)
+    .map((fragment: Fragment, index: number) => `[${index + 1}] (${fragment.chapter})\n${fragment.text.slice(0, 2000)}`)
     .join('\n\n')
 
   return [

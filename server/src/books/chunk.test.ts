@@ -18,3 +18,42 @@ test('склеивает абзацы одной главы до лимита и
 test('пустой список абзацев — нет фрагментов', () => {
   expect(chunkParagraphs([])).toEqual([])
 })
+
+test('перекрытие переносит последний абзац предыдущего фрагмента в следующий внутри одной главы', () => {
+  const fragments = chunkParagraphs([
+    { chapter: 'I', text: 'aaaa' },
+    { chapter: 'I', text: 'bbbb' },
+    { chapter: 'I', text: 'cccc' },
+  ], 10, 1)
+
+  expect(fragments).toEqual([
+    { id: 'f0', index: 0, chapter: 'I', text: 'aaaa\nbbbb' },
+    { id: 'f1', index: 1, chapter: 'I', text: 'bbbb\ncccc' },
+  ])
+})
+
+test('перекрытие не переносится через границу глав', () => {
+  const fragments = chunkParagraphs([
+    { chapter: 'I', text: 'aaaa' },
+    { chapter: 'I', text: 'bbbb' },
+    { chapter: 'II', text: 'cccc' },
+  ], 10, 1)
+
+  expect(fragments).toEqual([
+    { id: 'f0', index: 0, chapter: 'I', text: 'aaaa\nbbbb' },
+    { id: 'f1', index: 1, chapter: 'II', text: 'cccc' },
+  ])
+})
+
+test('абзац длиннее maxChars при перекрытии не дублируется и не вызывает лишних хвостов', () => {
+  const long = 'x'.repeat(15)
+  const fragments = chunkParagraphs([
+    { chapter: 'I', text: long },
+    { chapter: 'I', text: 'bbbb' },
+  ], 10, 1)
+
+  expect(fragments).toEqual([
+    { id: 'f0', index: 0, chapter: 'I', text: long },
+    { id: 'f1', index: 1, chapter: 'I', text: 'bbbb' },
+  ])
+})

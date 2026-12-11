@@ -5,9 +5,9 @@ export interface RankedFragment {
   relevance: number
 }
 
-const K = 60
+const K = 20
 const VECTOR_WEIGHT = 1
-const BM25_WEIGHT = 0.7
+const BM25_WEIGHT = 0.9
 
 // Reciprocal Rank Fusion: чем выше место фрагмента в списке, тем больше он получает очков.
 export function fuseRanks(vectorIds: string[], bm25Ids: string[], limit = 10): RankedFragment[] {

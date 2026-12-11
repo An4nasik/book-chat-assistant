@@ -47,9 +47,23 @@ export async function chat(messages: LlmMessage[]): Promise<string> {
     messages,
     stream: false,
     think: false,
-    options: { temperature: 0.2 },
+    options: { temperature: 0.2, num_ctx: 3072 },
   })
 
   // Если модель всё же вывела рассуждения, оставляем только текст после </think>.
   return result.message.content.replace(/^[\s\S]*<\/think>/, '').trim()
+}
+
+export async function chatJson<T>(messages: LlmMessage[], format: object): Promise<T> {
+  const result = await post<{ message: { content: string } }>('/api/chat', {
+    model: config.chatModel,
+    messages,
+    stream: false,
+    think: false,
+    format,
+    options: { temperature: 0, num_predict: 160, num_ctx: 3072 },
+  })
+  const cleaned = result.message.content.replace(/^[\s\S]*<\/think>/, '').trim()
+
+  return JSON.parse(cleaned) as T
 }

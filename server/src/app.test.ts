@@ -6,7 +6,7 @@ import request from 'supertest'
 
 import { createApp } from './app'
 import { config } from './config'
-import { chat, embedQuery, embedTexts } from './llm/ollama'
+import { chat, chatJson, embedQuery, embedTexts } from './llm/ollama'
 import { saveVectors, searchVectors } from './search/vectors'
 
 jest.mock('./llm/ollama')
@@ -180,4 +180,19 @@ test('если поиск ничего не нашёл, модель не выз
 
   expect(response.body.message).toMatchObject({ text: 'В книге не нашлось ответа.', sources: [] })
   expect(chat).not.toHaveBeenCalled()
+})
+
+test('rerank поднимает выбранный моделью фрагмент на первое место в источниках', async () => {
+  const bookId = await uploadReadyBook()
+
+  jest.mocked(chatJson).mockResolvedValue({ relevant: [2, 1] })
+  const answer = await request(app).post(`/api/books/${bookId}/messages`).send({ question: 'Почему Котик отказала?' })
+
+  expect(answer.status).toBe(200)
+  expect(answer.body.message.sources[0]).toMatchObject({
+    fragmentId: 'f0',
+    chapter: 'I',
+    relevance: 1,
+  })
+  expect(jest.mocked(chat).mock.calls[0][0][1].content).toContain('[1] (I)')
 })

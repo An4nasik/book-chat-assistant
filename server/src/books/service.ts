@@ -3,17 +3,20 @@ import { randomUUID } from 'node:crypto'
 import { chunkParagraphs } from './chunk.js'
 import { decodeText, parseFb2, parseTxt } from './parse.js'
 import { saveBook } from './store.js'
+import { config } from '../config.js'
 import { buildMessages, extractCitations, NOT_FOUND, renumberCitations } from '../llm/answer.js'
 import { chat, embedQuery, embedTexts } from '../llm/ollama.js'
 import { buildIndex, searchBm25 } from '../search/bm25.js'
 import { fuseRanks } from '../search/hybrid.js'
+import { rerankCandidates } from '../search/rerank.js'
 import { saveVectors, searchVectors } from '../search/vectors.js'
 
+import type { CandidateFragment } from '../search/rerank.js'
 import type { Book, Fragment, Source } from '../types.js'
 
 export class BadFileError extends Error {}
 
-export function createBook(fileName: string, content: Buffer): Book {
+export function createBook(fileName: string, content: Buffer, maxChars = 600, overlapParagraphs = 0): Book {
   const extension = fileName.toLowerCase().split('.').pop()
 
   if (extension !== 'txt' && extension !== 'fb2') {
@@ -22,7 +25,7 @@ export function createBook(fileName: string, content: Buffer): Book {
 
   const text = decodeText(content)
   const parsed = extension === 'fb2' ? parseFb2(text) : parseTxt(text, fileName)
-  const fragments = chunkParagraphs(parsed.paragraphs)
+  const fragments = chunkParagraphs(parsed.paragraphs, maxChars, overlapParagraphs)
 
   if (fragments.length === 0) {
     throw new BadFileError('В файле не найден текст')
@@ -56,26 +59,88 @@ export async function indexBook(book: Book): Promise<Book> {
   return book
 }
 
+export type SearchMode = 'bm25' | 'vector' | 'hybrid' | 'hybrid-rerank'
+
 export interface Answer {
   text: string
   sources: Source[]
 }
 
-export async function answerQuestion(book: Book, question: string): Promise<Answer> {
-  const vector = await embedQuery(question)
-  const vectorIds = await searchVectors(book.id, vector)
-  const bm25Ids = searchBm25(book.id, book.fragments, question)
-  const candidates = fuseRanks(vectorIds, bm25Ids).flatMap((item) => {
+function toCandidates(book: Book, ranked: { id: string, relevance: number }[]): CandidateFragment[] {
+  return ranked.flatMap((item) => {
     const fragment = book.fragments.find((each: Fragment) => each.id === item.id)
 
     return fragment ? [{ fragment, relevance: item.relevance }] : []
   })
+}
+
+function mapIdsToCandidates(book: Book, ids: string[]): CandidateFragment[] {
+  return toCandidates(
+    book,
+    ids.map((id: string, index: number) => ({ id, relevance: Number((1 / (index + 1)).toFixed(4)) })),
+  )
+}
+
+// Для лидеров выдачи добавляет соседние фрагменты той же главы, чтобы реранкер видел смежные реплики диалога.
+function expandWithNeighbors(book: Book, candidates: CandidateFragment[], limit: number): CandidateFragment[] {
+  const seen = new Set(candidates.map((item: CandidateFragment) => item.fragment.id))
+  const expanded = [...candidates]
+
+  for (const seed of candidates.slice(0, 4)) {
+    for (const offset of [-1, 1]) {
+      if (expanded.length >= limit) {
+        return expanded.slice(0, limit)
+      }
+
+      const neighbor = book.fragments[seed.fragment.index + offset]
+
+      if (neighbor && neighbor.chapter === seed.fragment.chapter && !seen.has(neighbor.id)) {
+        seen.add(neighbor.id)
+        expanded.push({ fragment: neighbor, relevance: Number((seed.relevance * 0.75).toFixed(4)) })
+      }
+    }
+  }
+
+  return expanded.slice(0, limit)
+}
+
+export async function retrieveFragments(book: Book, question: string, mode?: SearchMode): Promise<CandidateFragment[]> {
+  const activeMode = mode ?? (config.rerankEnabled ? 'hybrid-rerank' : 'hybrid')
+
+  if (activeMode === 'bm25') {
+    return mapIdsToCandidates(book, searchBm25(book.id, book.fragments, question, config.contextLimit))
+  }
+
+  const vector = await embedQuery(question)
+
+  if (activeMode === 'vector') {
+    const vectorIds = await searchVectors(book.id, vector, config.contextLimit)
+
+    return mapIdsToCandidates(book, vectorIds)
+  }
+
+  const vectorIds = await searchVectors(book.id, vector, 25)
+  const bm25Ids = searchBm25(book.id, book.fragments, question, 25)
+
+  if (activeMode === 'hybrid') {
+    return toCandidates(book, fuseRanks(vectorIds, bm25Ids, config.contextLimit))
+  }
+
+  const baseCount = Math.max(config.contextLimit, config.candidateLimit - 6)
+  const fused = toCandidates(book, fuseRanks(vectorIds, bm25Ids, baseCount))
+  const expanded = expandWithNeighbors(book, fused, config.candidateLimit)
+
+  return rerankCandidates(question, expanded, config.contextLimit)
+}
+
+export async function answerQuestion(book: Book, question: string, mode?: SearchMode): Promise<Answer> {
+  const candidates = await retrieveFragments(book, question, mode)
 
   if (candidates.length === 0) {
     return { text: NOT_FOUND, sources: [] }
   }
 
-  const answer = await chat(buildMessages(question, candidates.map((candidate) => candidate.fragment)))
+  const answer = await chat(buildMessages(question, candidates.map((candidate: CandidateFragment) => candidate.fragment)))
   const cited = extractCitations(answer, candidates.length)
   const sources = cited.map((number: number) => {
     const { fragment, relevance } = candidates[number - 1]
