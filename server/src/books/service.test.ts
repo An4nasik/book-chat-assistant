@@ -118,6 +118,7 @@ test('retrieveFragments в режиме hybrid-rerank добавляет сос�
 
   expect(results[0].fragment.id).toBe('f1')
   expect(results.some((item) => item.fragment.id === 'f3')).toBe(false)
+  expect(jest.mocked(chatJson).mock.calls[0][0][1].content).not.toContain('Прошло четыре года.')
 })
 
 test('answerQuestion передаёт явно выбранный режим поиска и обрабатывает пустой набор кандидатов', async () => {
